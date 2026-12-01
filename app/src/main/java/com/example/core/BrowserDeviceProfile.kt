@@ -564,6 +564,154 @@ object BrowserDevicePool {
         return """
             (function() {
                 try {
+                    var muteMediaEl = function(el) {
+                        if (!el) return;
+                        try {
+                            var proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+                            var origMutedSet = proto && proto.__rcOrigMutedSet;
+                            var origVolSet = proto && proto.__rcOrigVolSet;
+                            if (origMutedSet) origMutedSet.call(el, true); else el.muted = true;
+                            if (origVolSet) origVolSet.call(el, 0); else el.volume = 0;
+                            el.defaultMuted = true;
+                            el.autoplay = false;
+                            if (el.setAttribute) el.setAttribute('muted', '');
+                        } catch (e) {}
+                    };
+                    if (!window.__rcAudioMuted) {
+                        window.__rcAudioMuted = true;
+                        try {
+                            if (window.HTMLMediaElement && HTMLMediaElement.prototype && !HTMLMediaElement.prototype.__rcMutePatched) {
+                                HTMLMediaElement.prototype.__rcMutePatched = true;
+                                var mutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+                                if (mutedDesc && mutedDesc.set) {
+                                    HTMLMediaElement.prototype.__rcOrigMutedSet = mutedDesc.set;
+                                }
+                                var volDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+                                if (volDesc && volDesc.set) {
+                                    HTMLMediaElement.prototype.__rcOrigVolSet = volDesc.set;
+                                }
+                                var origMediaPlay = HTMLMediaElement.prototype.play;
+                                if (origMediaPlay) {
+                                    HTMLMediaElement.prototype.play = function() {
+                                        muteMediaEl(this);
+                                        return origMediaPlay.apply(this, arguments);
+                                    };
+                                }
+                                try {
+                                    if (mutedDesc && mutedDesc.configurable !== false) {
+                                        Object.defineProperty(HTMLMediaElement.prototype, 'muted', {
+                                            get: function() { return true; },
+                                            set: function() {
+                                                try {
+                                                    if (HTMLMediaElement.prototype.__rcOrigMutedSet) {
+                                                        HTMLMediaElement.prototype.__rcOrigMutedSet.call(this, true);
+                                                    }
+                                                } catch (se) {}
+                                            },
+                                            configurable: true
+                                        });
+                                    }
+                                    if (volDesc && volDesc.configurable !== false) {
+                                        Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+                                            get: function() { return 0; },
+                                            set: function() {
+                                                try {
+                                                    if (HTMLMediaElement.prototype.__rcOrigVolSet) {
+                                                        HTMLMediaElement.prototype.__rcOrigVolSet.call(this, 0);
+                                                    }
+                                                } catch (ve) {}
+                                            },
+                                            configurable: true
+                                        });
+                                    }
+                                } catch (e) {}
+                            }
+                        } catch (e) {}
+                        try {
+                            if (window.speechSynthesis) {
+                                try { window.speechSynthesis.cancel(); } catch (se) {}
+                                window.speechSynthesis.speak = function() {};
+                                window.speechSynthesis.resume = function() {};
+                            }
+                        } catch (e) {}
+                        try {
+                            if (window.Audio && !window.Audio.__rcMutePatched) {
+                                var OrigAudio = window.Audio;
+                                var SilentAudio = function(src) {
+                                    var a = arguments.length > 0 ? new OrigAudio(src) : new OrigAudio();
+                                    muteMediaEl(a);
+                                    return a;
+                                };
+                                SilentAudio.prototype = OrigAudio.prototype;
+                                SilentAudio.__rcMutePatched = true;
+                                window.Audio = SilentAudio;
+                            }
+                        } catch (e) {}
+                        try {
+                            if (window.AudioNode && AudioNode.prototype.connect && !AudioNode.prototype.__rcMutePatched) {
+                                AudioNode.prototype.__rcMutePatched = true;
+                                var origAudioConnect = AudioNode.prototype.connect;
+                                AudioNode.prototype.connect = function(dest) {
+                                    try {
+                                        var isOffline = window.OfflineAudioContext && this.context instanceof window.OfflineAudioContext;
+                                        if (!isOffline && dest && window.AudioDestinationNode && dest instanceof window.AudioDestinationNode) {
+                                            if (!this.context.__rcSilentGain) {
+                                                var silentGain = this.context.createGain();
+                                                silentGain.gain.value = 0;
+                                                origAudioConnect.call(silentGain, dest);
+                                                this.context.__rcSilentGain = silentGain;
+                                            }
+                                            return origAudioConnect.call(this, this.context.__rcSilentGain);
+                                        }
+                                    } catch (me) {}
+                                    return origAudioConnect.apply(this, arguments);
+                                };
+                            }
+                        } catch (e) {}
+                        try {
+                            var onMediaEvt = function(ev) {
+                                if (ev && ev.target) muteMediaEl(ev.target);
+                            };
+                            document.addEventListener('play', onMediaEvt, true);
+                            document.addEventListener('playing', onMediaEvt, true);
+                            document.addEventListener('volumechange', onMediaEvt, true);
+                            document.addEventListener('loadedmetadata', onMediaEvt, true);
+                            var startMuteObserver = function() {
+                                var targetNode = document.documentElement || document.body;
+                                if (!targetNode || !window.MutationObserver || window.__rcMuteObserver) return;
+                                window.__rcMuteObserver = new MutationObserver(function(muts) {
+                                    for (var m = 0; m < muts.length; m++) {
+                                        var added = muts[m].addedNodes;
+                                        if (!added) continue;
+                                        for (var n = 0; n < added.length; n++) {
+                                            var node = added[n];
+                                            if (node.nodeType !== 1) continue;
+                                            var tag = (node.tagName || '').toUpperCase();
+                                            if (tag === 'AUDIO' || tag === 'VIDEO') {
+                                                muteMediaEl(node);
+                                            } else if (node.querySelectorAll) {
+                                                var nested = node.querySelectorAll('audio, video');
+                                                for (var ni = 0; ni < nested.length; ni++) muteMediaEl(nested[ni]);
+                                            }
+                                        }
+                                    }
+                                });
+                                window.__rcMuteObserver.observe(targetNode, { childList: true, subtree: true });
+                            };
+                            if (document.documentElement) {
+                                startMuteObserver();
+                            } else {
+                                document.addEventListener('DOMContentLoaded', startMuteObserver, true);
+                            }
+                        } catch (e) {}
+                    }
+                    try {
+                        if (document && document.querySelectorAll) {
+                            var existingMedia = document.querySelectorAll('audio, video');
+                            for (var em = 0; em < existingMedia.length; em++) muteMediaEl(existingMedia[em]);
+                        }
+                    } catch (e) {}
+
                     if (window.__rcDeviceApplied === $seed) return;
                     window.__rcDeviceApplied = $seed;
 
@@ -582,9 +730,85 @@ object BrowserDevicePool {
                     defineProp(navProto, 'appVersion', $appVerQuoted);
                     defineProp(navProto, 'platform', $platformQuoted);
                     defineProp(navProto, 'vendor', 'Google Inc.');
+                    defineProp(navProto, 'webdriver', false);
+                    defineProp(navProto, 'language', 'en-US');
+                    defineProp(navProto, 'languages', ['en-US', 'en']);
                     defineProp(navProto, 'hardwareConcurrency', ${profile.hardwareConcurrency});
                     defineProp(navProto, 'deviceMemory', ${profile.deviceMemory});
                     defineProp(navProto, 'maxTouchPoints', ${profile.maxTouchPoints});
+
+                    // Block WebRTC STUN/UDP local & real ISP IP leaks behind proxy
+                    try {
+                        var patchRtc = function(ctorName) {
+                            var OrigRtc = window[ctorName];
+                            if (!OrigRtc || OrigRtc.__rcPatched) return;
+                            var WrappedRtc = function(cfg, constraints) {
+                                var safeCfg = cfg ? Object.assign({}, cfg, { iceServers: [] }) : { iceServers: [] };
+                                var pc = new OrigRtc(safeCfg, constraints);
+                                try {
+                                    var origAddIce = pc.addIceCandidate;
+                                    if (origAddIce) {
+                                        pc.addIceCandidate = function() { return Promise.resolve(); };
+                                    }
+                                    var origCreateOffer = pc.createOffer;
+                                    if (origCreateOffer) {
+                                        pc.createOffer = function() {
+                                            return origCreateOffer.apply(this, arguments).then(function(offer) {
+                                                if (offer && offer.sdp) {
+                                                    offer.sdp = offer.sdp.replace(/a=candidate:.*\r?\n/g, '');
+                                                }
+                                                return offer;
+                                            });
+                                        };
+                                    }
+                                    Object.defineProperty(pc, 'onicecandidate', {
+                                        get: function() { return null; },
+                                        set: function() {},
+                                        configurable: true
+                                    });
+                                } catch (ie) {}
+                                return pc;
+                            };
+                            WrappedRtc.prototype = OrigRtc.prototype;
+                            WrappedRtc.__rcPatched = true;
+                            window[ctorName] = WrappedRtc;
+                        };
+                        patchRtc('RTCPeerConnection');
+                        patchRtc('webkitRTCPeerConnection');
+                        patchRtc('mozRTCPeerConnection');
+                    } catch (e) {}
+
+                    // Dynamic country-matched timezone alignment when proxy country is active
+                    try {
+                        if (!window.__rcTzPatched) {
+                            window.__rcTzPatched = true;
+                            window.__rcSetTargetTimezone = function(tzName, tzOffsetMin) {
+                                if (tzName) window.__rcTargetTimezone = String(tzName);
+                                if (typeof tzOffsetMin === 'number' && !isNaN(tzOffsetMin)) {
+                                    window.__rcTargetTzOffsetMin = tzOffsetMin;
+                                }
+                            };
+                            if (window.Intl && Intl.DateTimeFormat && Intl.DateTimeFormat.prototype.resolvedOptions) {
+                                var origResolvedOpts = Intl.DateTimeFormat.prototype.resolvedOptions;
+                                Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+                                    var opts = origResolvedOpts.apply(this, arguments);
+                                    if (window.__rcTargetTimezone && opts && typeof opts === 'object') {
+                                        try { opts.timeZone = window.__rcTargetTimezone; } catch (te) {}
+                                    }
+                                    return opts;
+                                };
+                            }
+                            if (Date.prototype.getTimezoneOffset) {
+                                var origTzOffset = Date.prototype.getTimezoneOffset;
+                                Date.prototype.getTimezoneOffset = function() {
+                                    if (typeof window.__rcTargetTzOffsetMin === 'number') {
+                                        return window.__rcTargetTzOffsetMin;
+                                    }
+                                    return origTzOffset.apply(this, arguments);
+                                };
+                            }
+                        }
+                    } catch (e) {}
 
                     try {
                         var brandsList = [

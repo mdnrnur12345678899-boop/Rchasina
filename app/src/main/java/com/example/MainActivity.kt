@@ -322,7 +322,7 @@ fun RCHubApp(
                 activeTabCount > 0 -> "Creating accounts: $activeTabCount tab(s) active..."
                 waitingOtpCount > 0 -> "Waiting for OTP ($waitingOtpCount account)..."
                 uiState.isLiveChecking -> "Checking Live UID in background..."
-                shouldListenOtpInBackground -> "Listening for incoming OTPs (Auto-Notify & Copy ON)"
+                shouldListenOtpInBackground -> "Listening for finalized number OTPs (Auto-Copy ON)"
                 else -> "Running automation in background (minimized)..."
             }
             BackgroundWorkspaceService.start(context, status)
@@ -498,43 +498,11 @@ fun RCHubApp(
         emptySet()
     } else {
         when (uiState.currentDestination) {
-            AppDestination.WEB -> {
-                val active = uiState.activeTab
-                val hasCheckers = active?.isCheckingTripleNumbers == true && active.numberCheckers.isNotEmpty()
-                val viewingSingleChecker = active?.numberCheckers?.firstOrNull {
-                    it.checkerId == uiState.viewingCheckerId
-                }?.checkerId
-                when {
-                    viewingSingleChecker != null -> setOf(viewingSingleChecker)
-                    hasCheckers && uiState.webAllCheckersMode ->
-                        active!!.numberCheckers.map { it.checkerId }.toSet()
-                    else -> setOfNotNull(active?.tabId)
-                }
-            }
-            AppDestination.HOME -> {
-                val inProgressTabs = uiState.webTabs
-                    .filter { it.accountOutcome == com.example.ui.state.WebAccountOutcome.IN_PROGRESS }
-                val ids = mutableSetOf<Int>()
-                inProgressTabs.forEach { tab ->
-                    val showCheckers = (uiState.homeTabCheckerMode[tab.tabId] ?: true) &&
-                        tab.isCheckingTripleNumbers &&
-                        tab.numberCheckers.isNotEmpty()
-                    if (showCheckers) {
-                        val savedSel = uiState.homeTabSelectedCheckerId[tab.tabId]
-                        val focusedChecker = savedSel?.let { sid ->
-                            tab.numberCheckers.firstOrNull { it.checkerId == sid }?.checkerId
-                        }
-                        if (focusedChecker != null) {
-                            ids.add(focusedChecker)
-                        } else {
-                            ids.addAll(tab.numberCheckers.map { it.checkerId })
-                        }
-                    } else {
-                        ids.add(tab.tabId)
-                    }
-                }
-                ids
-            }
+            AppDestination.WEB -> setOfNotNull(uiState.activeTab?.tabId)
+            AppDestination.HOME -> uiState.webTabs
+                .filter { it.accountOutcome == com.example.ui.state.WebAccountOutcome.IN_PROGRESS }
+                .map { it.tabId }
+                .toSet()
             else -> emptySet()
         }
     }

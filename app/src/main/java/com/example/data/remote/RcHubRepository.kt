@@ -12,6 +12,9 @@ import com.example.data.model.OtpHistoryItem
 import com.example.data.model.RangeInfo
 import com.example.data.model.RcHubResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -25,6 +28,10 @@ import retrofit2.Retrofit
 import java.util.concurrent.TimeUnit
 
 class RcHubRepository {
+
+    private val getNumPaceMutex = Mutex()
+    @Volatile
+    private var lastGetNumAtMs: Long = 0L
 
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .proxy(java.net.Proxy.NO_PROXY)
@@ -121,15 +128,27 @@ class RcHubRepository {
         }.toString()
         val requestBody = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
 
-        return callWithFallback(
-            apiKey = apiKey,
-            primaryCall = { api.postGeneric(buildUrl(baseUrl, "getnum"), authHeaders(apiKey), requestBody) },
-            fallbackCall = { api.postGeneric(buildUrl(baseUrl, "number/request"), authHeaders(apiKey), requestBody) }
-        ).let { result ->
-            when (result) {
+        var lastError: RcHubResult.Error? = null
+        for (attempt in 0..2) {
+            getNumPaceMutex.withLock {
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastGetNumAtMs
+                val minGapMs = 280L
+                if (elapsed in 0 until minGapMs) {
+                    delay(minGapMs - elapsed)
+                }
+                lastGetNumAtMs = System.currentTimeMillis()
+            }
+
+            val rawRes = callWithFallback(
+                apiKey = apiKey,
+                primaryCall = { api.postGeneric(buildUrl(baseUrl, "getnum"), authHeaders(apiKey), requestBody) },
+                fallbackCall = { api.postGeneric(buildUrl(baseUrl, "number/request"), authHeaders(apiKey), requestBody) }
+            )
+            when (rawRes) {
                 is RcHubResult.Success -> {
-                    val data = result.data.optJSONObject("data") ?: result.data
-                    RcHubResult.Success(
+                    val data = rawRes.data.optJSONObject("data") ?: rawRes.data
+                    return RcHubResult.Success(
                         NumberRequestData(
                             fullNumber = data.optString("full_number", ""),
                             nationalNumber = data.optString("national_number", ""),
@@ -137,15 +156,24 @@ class RcHubRepository {
                             country = data.optString("country", ""),
                             operatorName = data.optString("operator", "")
                         ),
-                        result.message,
-                        result.status
+                        rawRes.message,
+                        rawRes.status
                     )
                 }
-                is RcHubResult.Error -> result
-                is RcHubResult.OutOfStock -> result
-                is RcHubResult.Waiting -> result
+                is RcHubResult.OutOfStock -> return rawRes
+                is RcHubResult.Waiting -> return rawRes
+                is RcHubResult.Error -> {
+                    val isTransient = rawRes.code in setOf(0, 408, 429, 500, 502, 503, 504) ||
+                        rawRes.status in setOf("network_error", "empty_response", "invalid_json")
+                    if (!isTransient || attempt >= 2) {
+                        return rawRes
+                    }
+                    lastError = rawRes
+                    delay(550L * (attempt + 1))
+                }
             }
         }
+        return lastError ?: RcHubResult.Error(0, "network_error", "Failed to request number")
     }
 
     suspend fun pollOtp(

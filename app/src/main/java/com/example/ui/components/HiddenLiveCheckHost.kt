@@ -81,9 +81,13 @@ fun HiddenLiveCheckHost(
             .alpha(0.01f),
         factory = { ctx ->
             FrameLayout(ctx).apply {
+                isSoundEffectsEnabled = false
                 layoutParams = FrameLayout.LayoutParams(1, 1)
                 visibility = View.VISIBLE
                 val wv = WebView(ctx).apply {
+                    isSoundEffectsEnabled = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                     if (runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)) {
                         runCatching {
                             WebViewCompat.setProfile(this, "rc_live_checker")
@@ -104,6 +108,7 @@ fun HiddenLiveCheckHost(
                         databaseEnabled = true
                         loadsImagesAutomatically = false
                         blockNetworkImage = true
+                        mediaPlaybackRequiresUserGesture = true
                         cacheMode = WebSettings.LOAD_DEFAULT
                     }
                     applyDeviceProfileToWebView(this, deviceProfile)
@@ -209,7 +214,7 @@ fun HiddenLiveCheckHost(
 
                                     function setInputFieldValue(el, val) {
                                         if (!el) return;
-                                        el.focus();
+                                        try { el.dispatchEvent(new FocusEvent('focus', { bubbles: true })); } catch (e) {}
                                         var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set ||
                                                      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                                         if (setter) {
@@ -233,7 +238,7 @@ fun HiddenLiveCheckHost(
 
                                     function forceClick(el) {
                                         if (!el) return;
-                                        el.focus();
+                                        try { el.dispatchEvent(new FocusEvent('focus', { bubbles: true })); } catch (e) {}
                                         try { el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, view: window })); } catch(e){}
                                         try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })); } catch(e){}
                                         try { el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, view: window })); } catch(e){}

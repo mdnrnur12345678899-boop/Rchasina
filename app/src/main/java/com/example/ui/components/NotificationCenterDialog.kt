@@ -208,16 +208,16 @@ fun NotificationCenterDialog(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "System Alerts (OTP & Notice)",
+                                    text = "System Alerts (Notices)",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = if (notificationsEnabled) {
-                                        "ON — show push alerts when OTP or notice arrives"
+                                        "ON — show push alerts when admin notices arrive"
                                     } else {
-                                        "OFF — muted (auto-copy & inbox still active)"
+                                        "OFF — muted (auto-copy for finalized numbers still active)"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant

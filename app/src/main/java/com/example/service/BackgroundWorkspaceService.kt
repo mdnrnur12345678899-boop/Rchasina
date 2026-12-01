@@ -96,6 +96,25 @@ class BackgroundWorkspaceService : Service() {
         return START_STICKY
     }
 
+    private fun collectPendingFinalizedDigits(vararg rawJsonList: String): Set<String> {
+        val out = linkedSetOf<String>()
+        rawJsonList.forEach { raw ->
+            if (raw.isBlank()) return@forEach
+            runCatching {
+                val arr = org.json.JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val otp = obj.optString("otp", "").trim()
+                    val numDigits = obj.optString("number", "").filter { it.isDigit() }
+                    if (otp.isBlank() && numDigits.isNotBlank()) {
+                        out.add(numDigits)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     private fun startFallbackOtpWatcher() {
         backgroundOtpJob?.cancel()
         backgroundOtpJob = serviceScope.launch {
@@ -111,6 +130,10 @@ class BackgroundWorkspaceService : Service() {
                         NoticeSyncManager.pollAndNotify(applicationContext, apiRepo, prefsRepo)
                     }
                     if (!prefs.autoRefreshEnabled) return@runCatching
+                    val pendingDigits = collectPendingFinalizedDigits(
+                        prefs.createdAccountsJson,
+                        prefs.savedHistoryJson
+                    )
                     when (val res = apiRepo.fetchOtpHistory(prefs.baseUrl, prefs.apiKey)) {
                         is RcHubResult.Success -> {
                             val items = res.data
@@ -122,7 +145,11 @@ class BackgroundWorkspaceService : Service() {
                                 OtpRealtimeCoordinator.hasHistoryBaseline = true
                             } else {
                                 val newItems = items
-                                    .filter { it.otp.isNotBlank() }
+                                    .filter { it.otp.isNotBlank() && it.number.isNotBlank() }
+                                    .filter { item ->
+                                        val digits = item.number.filter { ch -> ch.isDigit() }
+                                        digits.isNotBlank() && digits in pendingDigits
+                                    }
                                     .filter { !OtpRealtimeCoordinator.isHistoryKeySeen(OtpRealtimeCoordinator.buildHistoryItemKey(it)) }
                                     .asReversed()
                                 OtpRealtimeCoordinator.markHistorySeen(allKeys)
@@ -133,7 +160,7 @@ class BackgroundWorkspaceService : Service() {
                                         otp = item.otp,
                                         service = item.service,
                                         autoCopyEnabled = prefs.autoCopyOtp,
-                                        showSystemNotification = prefs.notificationsEnabled
+                                        showSystemNotification = false
                                     )
                                 }
                             }

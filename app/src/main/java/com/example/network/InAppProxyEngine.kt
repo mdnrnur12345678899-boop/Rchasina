@@ -5,6 +5,9 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,7 +53,8 @@ data class ProxyEndpoint(
     val host: String = "",
     val port: Int = 0,
     val username: String = "",
-    val password: String = ""
+    val password: String = "",
+    val countryTag: String = ""
 ) {
     val isValid: Boolean
         get() = host.isNotBlank() && port in 1..65535
@@ -84,6 +88,80 @@ data class ProxyEndpoint(
 
 object ProxyParser {
 
+    private fun extractLeadingOrTrailingCountryTag(rawLine: String): Pair<String, String> {
+        var text = rawLine.trim()
+        var foundTag = ""
+
+        // Trailing #TAG or #CountryName (e.g. "ip:port:user:pass #US" or "socks5://u:p@ip:port#ID")
+        val hashIdx = text.lastIndexOf('#')
+        if (hashIdx > 4) {
+            val maybeAfterHash = text.substring(hashIdx + 1).trim()
+            val resolved = com.example.core.CountryPhoneMatcher.countryFromLabel(maybeAfterHash)
+            if (resolved != null) {
+                foundTag = resolved.code
+                text = text.substring(0, hashIdx).trim()
+            }
+        }
+
+        // Leading [US] or (US) prefix
+        val bracketMatch = Regex("^\\s*[\\[\\(]([A-Za-z][A-Za-z\\s']{1,24})[\\]\\)]\\s*(.+)$").find(text)
+        if (bracketMatch != null) {
+            val resolved = com.example.core.CountryPhoneMatcher.countryFromLabel(bracketMatch.groupValues[1])
+            if (resolved != null) {
+                if (foundTag.isBlank()) foundTag = resolved.code
+                text = bracketMatch.groupValues[2].trim()
+            }
+        }
+
+        // Leading "US|...", "US - ...", "Indonesia: ..." (only when prefix isn't a proxy scheme or host/IP)
+        val prefixMatch = Regex("^([A-Za-z][A-Za-z\\s']{1,24})(?:\\s*\\|\\s*|\\s+-\\s+|\\s*:\\s+)(.+)$").find(text)
+        if (prefixMatch != null) {
+            val candidateLabel = prefixMatch.groupValues[1].trim()
+            val lowerLabel = candidateLabel.lowercase(Locale.US)
+            if (lowerLabel !in setOf("http", "https", "socks", "socks5", "socks5h")) {
+                val resolved = com.example.core.CountryPhoneMatcher.countryFromLabel(candidateLabel)
+                if (resolved != null) {
+                    if (foundTag.isBlank()) foundTag = resolved.code
+                    text = prefixMatch.groupValues[2].trim()
+                }
+            }
+        }
+
+        // Trailing "|US" or "|Indonesia" when not part of host:port|user|pass
+        val lastPipe = text.lastIndexOf('|')
+        if (lastPipe > 4) {
+            val afterPipe = text.substring(lastPipe + 1).trim()
+            val beforePipe = text.substring(0, lastPipe).trim()
+            val resolved = com.example.core.CountryPhoneMatcher.countryFromLabel(afterPipe)
+            if (resolved != null && (':' in beforePipe && beforePipe.count { it == '|' } == 0 || beforePipe.count { it == '|' } >= 2)) {
+                if (foundTag.isBlank()) foundTag = resolved.code
+                text = beforePipe
+            }
+        }
+
+        return text to foundTag
+    }
+
+    private fun inferEmbeddedCountryTag(host: String, username: String, password: String): String {
+        val combined = "$username $password $host"
+        if (combined.contains("{COUNTRY", ignoreCase = true) || combined.contains("{CC", ignoreCase = true)) {
+            return ""
+        }
+        val patterns = listOf(
+            Regex("(?:^|[^a-zA-Z])(?:country|cc|region|geo|area|loc)[-_=:]([a-zA-Z]{2})(?:[^a-zA-Z]|$)", RegexOption.IGNORE_CASE),
+            Regex("(?:^|[^a-zA-Z])cr\\.([a-zA-Z]{2})(?:[^a-zA-Z]|$)", RegexOption.IGNORE_CASE),
+            Regex("^([a-zA-Z]{2})\\.", RegexOption.IGNORE_CASE)
+        )
+        for (p in patterns) {
+            val m = p.find(combined)
+            if (m != null) {
+                val info = com.example.core.CountryPhoneMatcher.countryFromCode(m.groupValues[1])
+                if (info != null) return info.code
+            }
+        }
+        return ""
+    }
+
     /**
      * Parses single-line proxy strings:
      * - socks5://user:pass@host:port
@@ -93,9 +171,11 @@ object ProxyParser {
      * - host:port:user:pass
      * - host:port|user|pass
      * - host:port
+     * Supports optional country prefix/suffix labels (e.g. "US|ip:port:user:pass", "ip:port:u:p #ID").
      */
     fun parseLine(raw: String, defaultProtocol: ProxyProtocol = ProxyProtocol.HTTP): ProxyEndpoint? {
-        var text = raw.trim()
+        val (stripped, labelCountryTag) = extractLeadingOrTrailingCountryTag(raw)
+        var text = stripped.trim()
         if (text.isBlank()) return null
 
         var protocol = defaultProtocol
@@ -125,6 +205,11 @@ object ProxyParser {
         text = text.substringBefore('/').trim()
         if (text.isBlank()) return null
 
+        fun buildEndpoint(h: String, p: Int, u: String, pw: String): ProxyEndpoint {
+            val tag = labelCountryTag.ifBlank { inferEmbeddedCountryTag(h, u, pw) }
+            return ProxyEndpoint(protocol, h, p, u, pw, countryTag = tag)
+        }
+
         // Support pipe-separated format (host:port|user|pass or host|port|user|pass)
         if ('|' in text && '@' !in text) {
             val pipeParts = text.split('|').map { it.trim() }.filter { it.isNotEmpty() }
@@ -133,13 +218,13 @@ object ProxyParser {
                 val h = hp[0].trim()
                 val p = hp.getOrNull(1)?.trim()?.toIntOrNull()
                 if (h.isNotBlank() && p != null && p in 1..65535) {
-                    return ProxyEndpoint(protocol, h, p, pipeParts[1], pipeParts[2])
+                    return buildEndpoint(h, p, pipeParts[1], pipeParts[2])
                 }
             } else if (pipeParts.size >= 4) {
                 val h = pipeParts[0]
                 val p = pipeParts[1].toIntOrNull()
                 if (h.isNotBlank() && p != null && p in 1..65535) {
-                    return ProxyEndpoint(protocol, h, p, pipeParts[2], pipeParts.drop(3).joinToString("|"))
+                    return buildEndpoint(h, p, pipeParts[2], pipeParts.drop(3).joinToString("|"))
                 }
             }
         }
@@ -174,7 +259,7 @@ object ProxyParser {
                     password = parts.drop(2).joinToString(":").trim()
                 }
                 return if (host.isNotBlank() && port in 1..65535) {
-                    ProxyEndpoint(protocol, host, port, username, password)
+                    buildEndpoint(host, port, username, password)
                 } else {
                     null
                 }
@@ -187,7 +272,7 @@ object ProxyParser {
                 val host = colonParts[0].trim()
                 val port = colonParts[1].trim().toIntOrNull() ?: return null
                 if (host.isBlank() || port !in 1..65535) null
-                else ProxyEndpoint(protocol, host, port, username, password)
+                else buildEndpoint(host, port, username, password)
             }
             colonParts.size >= 4 && atIdx == -1 -> {
                 // host:port:user:pass (password may itself contain colons)
@@ -196,14 +281,22 @@ object ProxyParser {
                 val user = colonParts[2].trim()
                 val pass = colonParts.drop(3).joinToString(":").trim()
                 if (host.isBlank() || port !in 1..65535) null
-                else ProxyEndpoint(protocol, host, port, user, pass)
+                else buildEndpoint(host, port, user, pass)
             }
             else -> null
         }
     }
 
     fun parsePool(rawPool: String, defaultProtocol: ProxyProtocol = ProxyProtocol.HTTP): List<ProxyEndpoint> {
-        return rawPool.split('\n', ',', ';')
+        return rawPool.split('\n', ',')
+            .flatMap { segment ->
+                // Split on ';' only when not inside a country=xx;session=... auth string
+                if (';' in segment && !segment.contains("country=", ignoreCase = true) && !segment.contains("session=", ignoreCase = true)) {
+                    segment.split(';')
+                } else {
+                    listOf(segment)
+                }
+            }
             .mapNotNull { parseLine(it, defaultProtocol) }
             .filter { it.isValid }
             .toList()
@@ -256,6 +349,7 @@ object InAppProxyManager {
     private val lock = Any()
     private val proxyMutationMutex = Mutex()
     private val activeTabs = ConcurrentHashMap<Int, ProxyEndpoint>()
+    private val tabCountryCodes = ConcurrentHashMap<Int, String>()
     private val userAgentEndpoints = ConcurrentHashMap<String, ProxyEndpoint>()
     private val directTabUserAgents = ConcurrentHashMap<String, Int>()
     private val tabUserAgents = ConcurrentHashMap<Int, String>()
@@ -263,8 +357,9 @@ object InAppProxyManager {
     private val httpsPlainFallbackHosts = ConcurrentHashMap<String, Boolean>()
     private val verifiedEndpointCache = ConcurrentHashMap<String, Long>()
     private val exitGeoCache = ConcurrentHashMap<String, Pair<ProxyExitInfo, Long>>()
-    private val roundRobinCursor = java.util.concurrent.atomic.AtomicInteger(0)
     private val ipRotationGeneration = java.util.concurrent.atomic.AtomicLong(1L)
+    private val roundRobinEndpointIndex = java.util.concurrent.atomic.AtomicInteger(0)
+    private val tabPinnedUntilMs = ConcurrentHashMap<Int, Long>()
     private val relayExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "rc-proxy-relay").apply { isDaemon = true }
     }
@@ -292,10 +387,22 @@ object InAppProxyManager {
 
     fun getActiveTabIds(): Set<Int> = activeTabs.keys.toSet()
 
+    fun getActiveTabEndpoint(tabId: Int): ProxyEndpoint? = activeTabs[tabId]
+
+    fun getActiveTabCountry(tabId: Int): String? = tabCountryCodes[tabId]
+
     fun isTabProxyActive(tabId: Int): Boolean = activeTabs.containsKey(tabId)
 
     fun isTabProxyActiveAndApplied(tabId: Int): Boolean =
         activeTabs.containsKey(tabId) && overrideApplied && serverRunning.get()
+
+    fun isTabProxyActiveForCountry(tabId: Int, countryCode: String?): Boolean {
+        if (!isTabProxyActiveAndApplied(tabId)) return false
+        val cleanTarget = countryCode?.trim()?.uppercase(Locale.US).orEmpty()
+        if (cleanTarget.isBlank()) return true
+        val activeCc = tabCountryCodes[tabId]?.trim()?.uppercase(Locale.US).orEmpty()
+        return activeCc == cleanTarget
+    }
 
     fun globalIpSlotForMain(browserSlot: Int): Int =
         (browserSlot - 1).coerceAtLeast(0)
@@ -310,6 +417,18 @@ object InAppProxyManager {
 
     fun currentIpRotationGeneration(): Long = ipRotationGeneration.get()
 
+    private fun hasDynamicCountryTemplate(endpoint: ProxyEndpoint): Boolean {
+        val combined = "${endpoint.host} ${endpoint.username} ${endpoint.password}"
+        if (combined.contains("{COUNTRY", ignoreCase = true) || combined.contains("{CC", ignoreCase = true)) {
+            return true
+        }
+        val paramRegex = Regex(
+            "(?:^|[^a-zA-Z0-9])(?:country|cc|region|geo|area|loc)[-_=:][a-zA-Z]{2,20}|cr\\.[a-zA-Z]{2}",
+            RegexOption.IGNORE_CASE
+        )
+        return paramRegex.containsMatchIn("${endpoint.username} ${endpoint.password}")
+    }
+
     fun resolveEndpointSessionTokens(
         endpoint: ProxyEndpoint,
         browserKey: String,
@@ -322,54 +441,134 @@ object InAppProxyManager {
         val sessionToken = "rc_${cleanKey}_g${gen}_$randTag"
         val cc = targetCountry?.trim()?.lowercase(Locale.US) ?: ""
         val ccUpper = cc.uppercase(Locale.US)
-        fun replaceTokens(value: String): String {
+        val countryNameSlug = com.example.core.CountryPhoneMatcher.countryFromCode(ccUpper)
+            ?.name
+            ?.replace(" ", "_")
+            ?.lowercase(Locale.US)
+            ?: cc
+
+        fun matchCaseCode(existingToken: String): String {
+            return if (existingToken.length >= 2 && existingToken.all { it.isUpperCase() }) ccUpper else cc
+        }
+
+        fun replaceCountryParam(input: String, prefixRegex: String, emitPrefix: String): String {
+            val regex = Regex(prefixRegex, RegexOption.IGNORE_CASE)
+            return regex.replace(input) { mr ->
+                val leading = mr.groupValues.getOrElse(1) { "" }
+                val existingCode = mr.groupValues.getOrElse(2) { "" }
+                "$leading$emitPrefix${matchCaseCode(existingCode)}"
+            }
+        }
+
+        fun replaceExistingSessionParam(input: String): String {
+            val sessionRegex = Regex(
+                "(^|[^a-zA-Z0-9])(session|sessid|session_id|sess_id)([-_=:])([A-Za-z0-9]{2,48})(?=$|[^a-zA-Z0-9])",
+                RegexOption.IGNORE_CASE
+            )
+            return sessionRegex.replace(input) { mr ->
+                val leading = mr.groupValues[1]
+                val key = mr.groupValues[2]
+                val sep = mr.groupValues[3]
+                val existingVal = mr.groupValues[4]
+                if (existingVal.startsWith("rc_", ignoreCase = true)) {
+                    mr.value
+                } else {
+                    "$leading$key$sep$sessionToken"
+                }
+            }
+        }
+
+        fun replaceTokens(value: String, isHostField: Boolean): String {
             if (value.isBlank()) return value
             var res = value
                 .replace("{SESSION}", sessionToken, ignoreCase = true)
                 .replace("{RAND}", "${gen}_$randTag", ignoreCase = true)
                 .replace("{ID}", "${cleanKey}_$gen", ignoreCase = true)
                 .replace("{SLOT}", cleanKey, ignoreCase = true)
+            if (!isHostField) {
+                res = replaceExistingSessionParam(res)
+            }
             if (cc.isNotBlank()) {
                 res = res
                     .replace("{COUNTRY_UPPER}", ccUpper, ignoreCase = true)
+                    .replace("{COUNTRY_LOWER}", cc, ignoreCase = true)
+                    .replace("{COUNTRY_NAME}", countryNameSlug, ignoreCase = true)
+                    .replace("{COUNTRY_SLUG}", countryNameSlug, ignoreCase = true)
                     .replace("{COUNTRY}", cc, ignoreCase = true)
-                if (res.contains("-country-", ignoreCase = true)) {
-                    res = res.replace(Regex("-country-[A-Za-z0-9]+", RegexOption.IGNORE_CASE), "-country-$cc")
-                }
-                if (res.contains("_country_", ignoreCase = true)) {
-                    res = res.replace(Regex("_country_[A-Za-z0-9]+", RegexOption.IGNORE_CASE), "_country_$cc")
-                }
-                if (res.contains("country=", ignoreCase = true)) {
-                    res = res.replace(Regex("country=[A-Za-z0-9]+", RegexOption.IGNORE_CASE), "country=$cc")
-                }
-                if (res.contains("-cc-", ignoreCase = true)) {
-                    res = res.replace(Regex("-cc-[A-Za-z0-9]+", RegexOption.IGNORE_CASE), "-cc-$cc")
-                }
-                if (res.contains("_cc_", ignoreCase = true)) {
-                    res = res.replace(Regex("_cc_[A-Za-z0-9]+", RegexOption.IGNORE_CASE), "_cc_$cc")
+                    .replace("{CC_UPPER}", ccUpper, ignoreCase = true)
+                    .replace("{CC}", cc, ignoreCase = true)
+
+                if (!isHostField) {
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])country-([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "country-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])country_([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "country_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])country=([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "country=")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])country:([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "country:")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cc-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cc-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cc_([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cc_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cc=([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cc=")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cr\\.([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cr.")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cr-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cr-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])cr_([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "cr_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])region-([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "region-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])region_([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "region_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])region=([a-zA-Z]{2,20})(?=$|[^a-zA-Z0-9])", "region=")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])geo-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "geo-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])geo_([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "geo_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])area-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "area-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])area_([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "area_")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])loc-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "loc-")
+                    res = replaceCountryParam(res, "(^|[^a-zA-Z0-9])c-([a-zA-Z]{2})(?=$|[^a-zA-Z0-9])", "c-")
+
+                    // Webshare format: username-US-rotate or username-US-1
+                    val wsRegex = Regex("-([A-Z]{2})-(rotate|\\d+)(?=$|[^a-zA-Z0-9])")
+                    if (wsRegex.containsMatchIn(res)) {
+                        res = wsRegex.replace(res) { mr ->
+                            val existingCode = mr.groupValues[1]
+                            val suffix = mr.groupValues[2]
+                            if (com.example.core.CountryPhoneMatcher.countryFromCode(existingCode) != null) {
+                                "-$ccUpper-$suffix"
+                            } else {
+                                mr.value
+                            }
+                        }
+                    }
                 }
             }
             return res
         }
         return endpoint.copy(
-            host = replaceTokens(endpoint.host),
-            username = replaceTokens(endpoint.username),
-            password = replaceTokens(endpoint.password)
+            host = replaceTokens(endpoint.host, isHostField = true),
+            username = replaceTokens(endpoint.username, isHostField = false),
+            password = replaceTokens(endpoint.password, isHostField = false),
+            countryTag = ccUpper.ifBlank { endpoint.countryTag }
         )
     }
 
-    private fun matchesCountryToken(endpoint: ProxyEndpoint, ccLower: String): Boolean {
-        if (ccLower.isBlank()) return false
-        val tokenRegex = Regex("(^|[^a-zA-Z])${Regex.escape(ccLower)}([^a-zA-Z]|$)", RegexOption.IGNORE_CASE)
+    private fun countryMatchScore(endpoint: ProxyEndpoint, ccLower: String): Int {
+        if (ccLower.isBlank()) return 0
+        val ccUpper = ccLower.uppercase(Locale.US)
+        val cachedGeo = exitGeoCache[endpointCacheKey(endpoint)]?.first?.countryCode?.trim()?.uppercase(Locale.US)
+        if (cachedGeo == ccUpper) return 100
+        if (endpoint.countryTag.equals(ccUpper, ignoreCase = true)) return 90
+
         val combined = "${endpoint.host} ${endpoint.username} ${endpoint.password}"
-        return combined.contains("{COUNTRY}", ignoreCase = true) ||
-            combined.contains("-country-$ccLower", ignoreCase = true) ||
-            combined.contains("_country_$ccLower", ignoreCase = true) ||
-            combined.contains("country=$ccLower", ignoreCase = true) ||
-            combined.contains("-cc-$ccLower", ignoreCase = true) ||
-            combined.contains("_cc_$ccLower", ignoreCase = true) ||
-            tokenRegex.containsMatchIn(endpoint.host) ||
-            tokenRegex.containsMatchIn(endpoint.username)
+        val explicitParam = Regex(
+            "(?:^|[^a-zA-Z0-9])(?:country|cc|region|geo|area|loc)[-_=:]$ccLower(?=$|[^a-zA-Z0-9])|(?:^|[^a-zA-Z0-9])cr\\.$ccLower(?=$|[^a-zA-Z0-9])",
+            RegexOption.IGNORE_CASE
+        )
+        if (explicitParam.containsMatchIn(combined)) return 85
+
+        val hostPrefix = Regex("^${Regex.escape(ccLower)}(?:[.-]|$)", RegexOption.IGNORE_CASE)
+        if (hostPrefix.containsMatchIn(endpoint.host.trim())) return 75
+
+        val countryName = com.example.core.CountryPhoneMatcher.countryFromCode(ccUpper)?.name.orEmpty()
+        if (countryName.isNotBlank() && combined.contains(countryName, ignoreCase = true)) return 70
+
+        if (hasDynamicCountryTemplate(endpoint)) return 60
+
+        val wordToken = Regex("(^|[^a-zA-Z])${Regex.escape(ccLower)}([^a-zA-Z]|$)", RegexOption.IGNORE_CASE)
+        if (wordToken.containsMatchIn(endpoint.host) || wordToken.containsMatchIn(endpoint.username)) return 25
+        return 0
     }
 
     fun pickEndpointForSlot(
@@ -396,8 +595,13 @@ object InAppProxyManager {
         val validPool = pool.filter { it.isValid }
         val cc = targetCountry?.trim()?.lowercase(Locale.US).orEmpty()
         val matchedPool = if (cc.isNotBlank() && validPool.isNotEmpty()) {
-            val matching = validPool.filter { ep -> matchesCountryToken(ep, cc) }
-            if (matching.isNotEmpty()) matching else validPool
+            val scored = validPool.map { it to countryMatchScore(it, cc) }
+            val bestScore = scored.maxOfOrNull { it.second } ?: 0
+            if (bestScore > 0) {
+                scored.filter { it.second == bestScore }.map { it.first }
+            } else {
+                validPool
+            }
         } else {
             validPool
         }
@@ -408,6 +612,47 @@ object InAppProxyManager {
             primary.takeIf { it.isValid }
         } ?: return null
         return resolveEndpointSessionTokens(base, browserKey, sessionSeed, targetCountry)
+    }
+
+    suspend fun resolveEndpointForCountry(
+        ipSlotIndex: Int,
+        browserKey: String,
+        sessionSeed: Int,
+        primary: ProxyEndpoint,
+        pool: List<ProxyEndpoint>,
+        rotationEpoch: Int = 0,
+        targetCountry: String?
+    ): ProxyEndpoint? {
+        val validPool = pool.filter { it.isValid }
+        val cc = targetCountry?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cc.isNotBlank() && validPool.size > 1) {
+            val alreadyMatched = validPool.any { countryMatchScore(it, cc) >= 60 }
+            if (!alreadyMatched) {
+                val uncached = validPool.filter { ep ->
+                    exitGeoCache[endpointCacheKey(ep)] == null
+                }.take(10)
+                if (uncached.isNotEmpty()) {
+                    withTimeoutOrNull(4_500L) {
+                        coroutineScope {
+                            uncached.map { ep ->
+                                async(Dispatchers.IO) {
+                                    runCatching { lookupExitGeoInfo(ep, forceRefresh = false) }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            }
+        }
+        return pickEndpointForBrowser(
+            ipSlotIndex = ipSlotIndex,
+            browserKey = browserKey,
+            sessionSeed = sessionSeed,
+            primary = primary,
+            pool = pool,
+            rotationEpoch = rotationEpoch,
+            targetCountry = targetCountry
+        )
     }
 
     private fun endpointCacheKey(endpoint: ProxyEndpoint): String =
@@ -493,7 +738,8 @@ object InAppProxyManager {
     suspend fun activateAndVerifyForTab(
         tabId: Int,
         endpoint: ProxyEndpoint,
-        userAgent: String? = null
+        userAgent: String? = null,
+        countryCode: String? = null
     ): ProxyActivationResult =
         proxyMutationMutex.withLock {
             if (!endpoint.isValid) {
@@ -509,6 +755,13 @@ object InAppProxyManager {
             }
 
             activeTabs[tabId] = endpoint
+            val resolvedCountry = countryCode?.trim()?.uppercase(Locale.US).orEmpty()
+                .ifBlank { endpoint.countryTag.trim().uppercase(Locale.US) }
+            if (resolvedCountry.isNotBlank()) {
+                tabCountryCodes[tabId] = resolvedCountry
+            } else {
+                tabCountryCodes.remove(tabId)
+            }
             currentUpstream = endpoint
             if (!userAgent.isNullOrBlank()) {
                 registerBrowserUserAgent(tabId, userAgent, endpoint)
@@ -520,6 +773,7 @@ object InAppProxyManager {
             val applied = applyWebViewProxyOverride(port)
             if (!applied) {
                 activeTabs.remove(tabId)
+                tabCountryCodes.remove(tabId)
                 tabUserAgents.remove(tabId)?.let { userAgentEndpoints.remove(it) }
                 currentUpstream = activeTabs.values.firstOrNull()
                 return@withLock ProxyActivationResult(false, "WebView proxy override unsupported or failed")
@@ -530,19 +784,37 @@ object InAppProxyManager {
     suspend fun pinTabForSignUp(
         tabId: Int,
         endpoint: ProxyEndpoint,
-        userAgent: String? = null
+        userAgent: String? = null,
+        countryCode: String? = null,
+        durationMs: Long = 12_000L
     ): ProxyActivationResult {
-        val res = activateAndVerifyForTab(tabId, endpoint, userAgent)
+        val res = activateAndVerifyForTab(tabId, endpoint, userAgent, countryCode)
         if (res.success) {
+            tabPinnedUntilMs[tabId] = System.currentTimeMillis() + durationMs
             pinnedSignUpUpstream = endpoint
-            pinnedSignUpUntilMs = System.currentTimeMillis() + 3_500L
+            pinnedSignUpUntilMs = System.currentTimeMillis() + durationMs
             currentUpstream = endpoint
         }
         return res
     }
 
+    suspend fun pinExistingTabIfActive(
+        tabId: Int,
+        durationMs: Long = 12_000L
+    ): ProxyEndpoint? {
+        val existing = activeTabs[tabId] ?: return null
+        if (!overrideApplied || !serverRunning.get()) return null
+        tabPinnedUntilMs[tabId] = System.currentTimeMillis() + durationMs
+        pinnedSignUpUpstream = existing
+        pinnedSignUpUntilMs = System.currentTimeMillis() + durationMs
+        currentUpstream = existing
+        return existing
+    }
+
     suspend fun deactivateForTab(tabId: Int) = proxyMutationMutex.withLock {
         val removed = activeTabs.remove(tabId)
+        tabCountryCodes.remove(tabId)
+        tabPinnedUntilMs.remove(tabId)
         tabUserAgents.remove(tabId)?.let { ua ->
             userAgentEndpoints.remove(ua)
             directTabUserAgents.remove(ua)
@@ -565,6 +837,8 @@ object InAppProxyManager {
 
     suspend fun deactivateAll() = proxyMutationMutex.withLock {
         activeTabs.clear()
+        tabCountryCodes.clear()
+        tabPinnedUntilMs.clear()
         userAgentEndpoints.clear()
         directTabUserAgents.clear()
         tabUserAgents.clear()
@@ -985,18 +1259,37 @@ object InAppProxyManager {
                 return null
             }
         }
+        val now = System.currentTimeMillis()
+        val mainCandidates = activeTabs.entries
+            .asSequence()
+            .filter { it.key > 0 && it.value.isValid }
+            .sortedBy { it.key }
+            .map { it.value }
+            .toList()
+        if (mainCandidates.isNotEmpty()) {
+            val distinctMain = mainCandidates.distinctBy { endpointCacheKey(it) }
+            if (distinctMain.size > 1) {
+                val idx = (roundRobinEndpointIndex.getAndIncrement() and 0x7FFFFFFF) % distinctMain.size
+                return distinctMain[idx]
+            }
+            return distinctMain.first()
+        }
+        val checkerCandidates = activeTabs.entries
+            .asSequence()
+            .filter { it.value.isValid }
+            .sortedBy { it.key }
+            .map { it.value }
+            .distinctBy { endpointCacheKey(it) }
+            .toList()
+        if (checkerCandidates.isNotEmpty()) {
+            val idx = (roundRobinEndpointIndex.getAndIncrement() and 0x7FFFFFFF) % checkerCandidates.size
+            return checkerCandidates[idx]
+        }
         val pinned = pinnedSignUpUpstream
-        if (pinned != null && System.currentTimeMillis() <= pinnedSignUpUntilMs) {
+        if (pinned != null && now <= pinnedSignUpUntilMs) {
             return pinned
         }
-        val distinctActive = activeTabs.values
-            .filter { it.isValid }
-            .distinctBy { endpointCacheKey(it) }
-        if (distinctActive.size > 1) {
-            val idx = (roundRobinCursor.getAndIncrement() and 0x7FFFFFFF) % distinctActive.size
-            return distinctActive[idx]
-        }
-        return distinctActive.firstOrNull() ?: currentUpstream
+        return currentUpstream
     }
 
     private fun connectThroughUpstream(
